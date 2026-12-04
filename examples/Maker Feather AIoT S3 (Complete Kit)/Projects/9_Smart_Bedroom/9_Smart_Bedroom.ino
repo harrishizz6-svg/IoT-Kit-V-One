@@ -1,43 +1,111 @@
-/*
+]/*
   ESP32 publish telemetry data to VOne Cloud (Smart Bedroom)
+  Board: Cytron Maker ESP32
 */
 
 #include "VOneMqttClient.h"
-#include <Adafruit_NeoPixel.h>
-#define NUMPIXELS 1
-#define DELAYVAL 500
 
-//define device id
-const char* Relay = "804eb6ba-09c9-43c5-a58e-37a81d619eb0";      //Replace this with YOUR deviceID for the relay
-const char* LEDLight1 = "1cd90ad1-0128-4bcc-b365-a6e29023e896";  //Replace this with YOUR deviceID for the first LED
-const char* LEDLight2 = "0f127883-bc5f-424e-b565-f22353424e5c";  //Replace this with YOUR deviceID for the second LED
-const char* LEDLight3 = "fca553e1-095f-4340-be62-77fbc579897e";  //Replace this with YOUR deviceID for the third LED
+// Device IDs (from your V-One Cloud)
+const char* Relay     = "a245a291-1fac-4e61-991b-a64d191bf0d0";
+const char* LEDLight1 = "e0ee9b1b-2575-4b16-9627-75b153abc9fe";
+const char* LEDLight2 = "499ec26b-8d1c-4901-8cb2-65f231f89e89";
+const char* LEDLight3 = "087b3d51-eef2-4b85-a8ee-89898d37a9d0";
 
-//Used Pins
-const int relayPin = 14;       //Pin 14
-const int ledPin1 = 21;        //Pin 21
-const int ledPin2 = 47;        //Pin 47
-const int ledPin3 = 48;        //Pin 48
-const int buttonPin = 3;       //Onboard button
-const int neoPin = 46;         //onboard Neopixel
+// Pins
+const int relayPin     = 14;
+const int ledPin1      = 32;
+const int ledPin2      = 33;   // moved from 35 (input only)
+const int ledPin3      = 25;   // moved from 34 (input only)
+const int buttonOnPin  = 4;    // Onboard user button -> toggles relay ON / OFF
+const int buttonOffPin = 27;   // Extra push button (GPIO27 to GND) -> turns relay OFF
 
-int buttonState = 0;
-int lastButtonState = 0;
-int colorIndex = 0;
-int colorValues[4][4] = { { 0, 0, 0 }, { 0, 0, 120 }, { 120, 0, 0 }, { 0, 120, 0 } };
-
-Adafruit_NeoPixel pixels(NUMPIXELS, neoPin, NEO_GRB + NEO_KHZ800);
-
-//Create an insance of VOneMqttClient
+volatile bool relayState = false;
 VOneMqttClient voneClient;
 
-//last message time
-unsigned long lastMsgTime = 0;
+// Set by the button task, sent to V-One from loop() so the dashboard stays in sync
+volatile bool relayStatusPending = false;
+String relayKey = "Relay";     // JSON key V-One uses for the relay (updated from incoming commands)
+
+// For an active-LOW 5V relay driven by the 3.3V ESP32:
+// ON  = pull the pin LOW
+// OFF = release the pin (input mode), because 3.3V HIGH may not switch it off
+void setRelay(bool on) {
+  relayState = on;
+  if (on) {
+    pinMode(relayPin, OUTPUT);
+    digitalWrite(relayPin, LOW);
+  } else {
+    pinMode(relayPin, INPUT);
+  }
+  Serial.println(on ? "Relay ON" : "Relay OFF");
+}
+
+void setLed(int pin, bool on) {
+  digitalWrite(pin, on ? HIGH : LOW);
+  Serial.println(on ? "LED ON" : "LED OFF");
+}
+
+// Turns the relay and all 3 LEDs on or off together
+void setAll(bool on) {
+  setRelay(on);
+  setLed(ledPin1, on);
+  setLed(ledPin2, on);
+  setLed(ledPin3, on);
+}
+
+// Lights each LED for 1 second at startup, to check the wiring
+void testLeds() {
+  const int pins[3] = { ledPin1, ledPin2, ledPin3 };
+
+  for (int i = 0; i < 3; i++) {
+    Serial.print("Testing LED on pin ");
+    Serial.println(pins[i]);
+    digitalWrite(pins[i], HIGH);
+    delay(1000);
+    digitalWrite(pins[i], LOW);
+  }
+}
+
+// Runs separately, so the buttons still work while WiFi or V-One is connecting
+// Onboard button -> relay ON / OFF (each press switches it)
+// OFF button     -> relay OFF
+void buttonTask(void* parameter) {
+  const int pins[2] = { buttonOnPin, buttonOffPin };
+  int buttonState[2] = { HIGH, HIGH };
+  int lastReading[2] = { HIGH, HIGH };
+  unsigned long lastChangeTime[2] = { 0, 0 };
+
+  for (;;) {
+    for (int i = 0; i < 2; i++) {
+      int reading = digitalRead(pins[i]);
+
+      if (reading != lastReading[i]) {
+        lastChangeTime[i] = millis();
+        lastReading[i] = reading;
+      }
+
+      // Debounce: accept the change only after it is stable for 40 ms
+      if (millis() - lastChangeTime[i] > 40 && reading != buttonState[i]) {
+        buttonState[i] = reading;
+
+        if (buttonState[i] == LOW) {   // pressed
+          if (i == 0) {
+            Serial.println("Onboard button pressed");
+            setRelay(!relayState);
+          } else {
+            Serial.println("OFF button pressed");
+            setRelay(false);
+          }
+          relayStatusPending = true;   // tell V-One in loop()
+        }
+      }
+    }
+
+    vTaskDelay(pdMS_TO_TICKS(10));
+  }
+}
 
 void setup_wifi() {
-
-  delay(10);
-  // We start by connecting to a WiFi network
   Serial.println();
   Serial.print("Connecting to ");
   Serial.println(WIFI_SSID);
@@ -50,154 +118,110 @@ void setup_wifi() {
     Serial.print(".");
   }
 
-  Serial.println("");
+  Serial.println();
   Serial.println("WiFi connected");
-  Serial.println("IP address: ");
+  Serial.print("IP address: ");
   Serial.println(WiFi.localIP());
 }
 
+// Reads ON/OFF from a V-One value, whatever widget sent it:
+// switch -> true/false, slider -> number (0 = OFF, anything else = ON), text -> "on"/"true"/"1"
+bool valueToOnOff(JSONVar value) {
+  String type = JSON.typeof(value);
+
+  if (type == "boolean") {
+    return (bool)value;
+  }
+  if (type == "number") {
+    return (double)value != 0;
+  }
+  if (type == "string") {
+    String s = (const char*)value;
+    s.trim();
+    s.toLowerCase();
+    return (s == "true" || s == "on" || s == "1" || (s.toFloat() != 0));
+  }
+  return false;
+}
+
 void triggerActuator_callback(const char* actuatorDeviceId, const char* actuatorCommand) {
-  //actuatorCommand format {"servo":90}
   Serial.print("Main received callback : ");
   Serial.print(actuatorDeviceId);
   Serial.print(" : ");
   Serial.println(actuatorCommand);
 
-  String errorMsg = "";
+  JSONVar commandObject = JSON.parse(actuatorCommand);
+  JSONVar keys = commandObject.keys();
 
-  JSONVar commandObjct = JSON.parse(actuatorCommand);
-  JSONVar keys = commandObjct.keys();
-
-  if (String(actuatorDeviceId) == Relay) {
-    //{"LEDLight":false}
-    String key = "";
-    bool commandValue = "";
-    for (int i = 0; i < keys.length(); i++) {
-      key = (const char*)keys[i];
-      commandValue = (bool)commandObjct[keys[i]];
-      Serial.print("Key : ");
-      Serial.println(key.c_str());
-      Serial.print("value : ");
-      Serial.println(commandValue);
-    }
-
-    if (commandValue == true) {
-      Serial.println("Relay ON");
-      digitalWrite(relayPin, true);
-    } else {
-      Serial.println("Relay OFF");
-      digitalWrite(relayPin, false);
-    }
-
-    voneClient.publishActuatorStatusEvent(actuatorDeviceId, actuatorCommand, true);
+  if (keys.length() == 0) {
+    Serial.println("Empty or invalid command");
+    return;
   }
 
-  if (String(actuatorDeviceId) == LEDLight1) {
-    //{"LEDLight":false}
-    String key = "";
-    bool commandValue = "";
-    for (int i = 0; i < keys.length(); i++) {
-      key = (const char*)keys[i];
-      commandValue = (bool)commandObjct[keys[i]];
-      Serial.print("Key : ");
-      Serial.println(key.c_str());
-      Serial.print("value : ");
-      Serial.println(commandValue);
-    }
-
-    if (commandValue == true) {
-      Serial.println("LED ON");
-      digitalWrite(ledPin1, true);
-    } else {
-      Serial.println("LED OFF");
-      digitalWrite(ledPin1, false);
-    }
-    voneClient.publishActuatorStatusEvent(actuatorDeviceId, actuatorCommand, true);
+  bool turnOn = false;
+  for (int i = 0; i < keys.length(); i++) {
+    turnOn = valueToOnOff(commandObject[keys[i]]);
   }
 
-  if (String(actuatorDeviceId) == LEDLight2) {
-    //{"LEDLight":false}
-    String key = "";
-    bool commandValue = "";
-    for (int i = 0; i < keys.length(); i++) {
-      key = (const char*)keys[i];
-      commandValue = (bool)commandObjct[keys[i]];
-      Serial.print("Key : ");
-      Serial.println(key.c_str());
-      Serial.print("value : ");
-      Serial.println(commandValue);
-    }
+  String id = String(actuatorDeviceId);
 
-    if (commandValue == true) {
-      Serial.println("LED ON");
-      digitalWrite(ledPin2, true);
-    } else {
-      Serial.println("LED OFF");
-      digitalWrite(ledPin2, false);
-    }
-    voneClient.publishActuatorStatusEvent(actuatorDeviceId, actuatorCommand, true);
+  if (id == Relay) {
+    relayKey = (const char*)keys[keys.length() - 1];   // remember the key V-One uses
+    setRelay(turnOn);
+  } else if (id == LEDLight1) {
+    setLed(ledPin1, turnOn);
+  } else if (id == LEDLight2) {
+    setLed(ledPin2, turnOn);
+  } else if (id == LEDLight3) {
+    setLed(ledPin3, turnOn);
+  } else {
+    Serial.println("Unknown device ID");
+    return;
   }
-  if (String(actuatorDeviceId) == LEDLight3) {
-    //{"LEDLight":false}
-    String key = "";
-    bool commandValue = "";
-    for (int i = 0; i < keys.length(); i++) {
-      key = (const char*)keys[i];
-      commandValue = (bool)commandObjct[keys[i]];
-      Serial.print("Key : ");
-      Serial.println(key.c_str());
-      Serial.print("value : ");
-      Serial.println(commandValue);
-    }
 
-    if (commandValue == true) {
-      Serial.println("LED ON");
-      digitalWrite(ledPin3, true);
-    } else {
-      Serial.println("LED OFF");
-      digitalWrite(ledPin3, false);
-    }
-    voneClient.publishActuatorStatusEvent(actuatorDeviceId, actuatorCommand, true);
-  }
+  voneClient.publishActuatorStatusEvent(actuatorDeviceId, actuatorCommand, true);
+}
+
+// Sends the relay's current state to V-One (after a button press)
+void publishRelayStatus() {
+  String status = "{\"" + relayKey + "\":" + (relayState ? "true" : "false") + "}";
+  Serial.print("Sending relay status to V-One: ");
+  Serial.println(status);
+  voneClient.publishActuatorStatusEvent(Relay, status.c_str(), true);
 }
 
 void setup() {
-  setup_wifi();
-  voneClient.setup();
-  voneClient.registerActuatorCallback(triggerActuator_callback);
+  Serial.begin(115200);
+  delay(1000);
 
-  pixels.begin();
-  pixels.show();
+  setRelay(false);
 
-  //actuator
-  pinMode(relayPin, OUTPUT);
   pinMode(ledPin1, OUTPUT);
   pinMode(ledPin2, OUTPUT);
   pinMode(ledPin3, OUTPUT);
-  pinMode(buttonPin, INPUT);
+  pinMode(buttonOnPin, INPUT_PULLUP);
+  pinMode(buttonOffPin, INPUT_PULLUP);
+
+  testLeds();
+
+  // Start the buttons before WiFi
+  xTaskCreate(buttonTask, "button", 4096, NULL, 1, NULL);
+
+  setup_wifi();
+  voneClient.setup();
+  voneClient.registerActuatorCallback(triggerActuator_callback);
 }
 
 void loop() {
-  buttonState = digitalRead(buttonPin);
-    if (buttonState != lastButtonState) {
-      if (buttonState == HIGH) {
-        colorIndex++;
-        if (colorIndex == 4) {
-          colorIndex = 0;
-        }
-        pixels.setPixelColor(0, pixels.Color(colorValues[colorIndex][0], colorValues[colorIndex][1], colorValues[colorIndex][2], colorValues[colorIndex][3]));
-        pixels.show();
-      }
-    }
-    lastButtonState = buttonState;
-
   if (!voneClient.connected()) {
     voneClient.reconnect();
   }
   voneClient.loop();
 
-  unsigned long cur = millis();
-  if (cur - lastMsgTime > INTERVAL) {
-    lastMsgTime = cur;
+  if (relayStatusPending && voneClient.connected()) {
+    relayStatusPending = false;
+    publishRelayStatus();
   }
+
+  delay(10);
 }
